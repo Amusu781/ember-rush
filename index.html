@@ -1,0 +1,517 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ember Rush — catch the stars, dodge the meteors</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #070412; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+"use strict";
+// EMBER RUSH — one prompt, one file, no libraries.
+// You are a little ember spirit at the bottom of a night sky. Catch the
+// falling stars, dodge the falling meteors. Every star you catch raises your
+// combo and multiplies the points; every star you let hit the ground resets
+// it. Three lives. It gets faster as your score climbs.
+// Controls: Left / Right arrows or A / D, or move the mouse. R runs it back.
+(function () {
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+
+  function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  const W = () => canvas.width;
+  const H = () => canvas.height;
+  const groundY = () => H() - 64;
+
+  // --- state -------------------------------------------------------------
+  const S = {
+    started: false,
+    alive: true,
+    score: 0,
+    best: 0,
+    combo: 1,
+    lives: 3,
+    level: 1,
+    time: 0,
+    shake: 0,
+    invuln: 0,
+    starTimer: 0,
+    meteorTimer: 0,
+    stars: [],
+    meteors: [],
+    sparks: [],
+    pops: [],
+    sky: [],
+    player: { x: 0, y: 0, tx: 0, vx: 0 },
+    keys: {},
+  };
+
+  // Static twinkling background stars, seeded once.
+  for (let i = 0; i < 130; i++) {
+    S.sky.push({
+      x: Math.random(), y: Math.random() * 0.85,
+      r: 0.6 + Math.random() * 1.8,
+      p: Math.random() * Math.PI * 2,
+      s: 0.5 + Math.random() * 1.5,
+    });
+  }
+
+  function reset() {
+    S.started = true;
+    S.alive = true;
+    S.score = 0;
+    S.combo = 1;
+    S.lives = 3;
+    S.level = 1;
+    S.time = 0;
+    S.invuln = 0;
+    S.stars = [];
+    S.meteors = [];
+    S.sparks = [];
+    S.pops = [];
+    S.player.x = W() / 2;
+    S.player.tx = W() / 2;
+    S.player.vx = 0;
+    S.player.y = groundY() - 26;
+  }
+
+  // --- spawning ----------------------------------------------------------
+  function spawnStar() {
+    S.stars.push({
+      x: 40 + Math.random() * (W() - 80),
+      y: -20,
+      vy: (190 + Math.random() * 100) * (1 + 0.12 * (S.level - 1)),
+      r: 13,
+      spin: Math.random() * Math.PI * 2,
+    });
+  }
+  function spawnMeteor() {
+    const dir = Math.random() < 0.5 ? -1 : 1;
+    S.meteors.push({
+      x: 40 + Math.random() * (W() - 80),
+      y: -30,
+      vy: (205 + Math.random() * 85) * (1 + 0.10 * (S.level - 1)),
+      vx: dir * (30 + Math.random() * 70),
+      r: 20 + Math.random() * 10,
+      rot: Math.random() * Math.PI * 2,
+      vr: (Math.random() - 0.5) * 3,
+    });
+  }
+
+  // --- autopilot (only when ?auto is in the address: for the video) ------
+  const AUTO = /[?#]auto/.test(location.search + location.hash);
+  function autopilot(dt) {
+    // Chase the most urgent star the ember can still reach before it
+    // lands: among the reachable ones, take the one closest to the
+    // ground. Then, of the spots near that star, take the closest one
+    // no meteor is predicted to land on in the next second.
+    let target = null;
+    let soonest = Infinity;
+    for (const st of S.stars) {
+      if (st.y >= groundY() - 10) continue;
+      const fall = (groundY() - st.y) / st.vy;
+      const travel = Math.abs(st.x - S.player.x) / 1150;
+      if (fall >= travel && fall < soonest) { soonest = fall; target = st; }
+    }
+    if (!target) {
+      for (const st of S.stars) {
+        if (st.y < groundY() - 10 && (!target || st.y > target.y)) target = st;
+      }
+    }
+    const want = target ? target.x : W() / 2;
+    const spots = [want];
+    for (const d of [140, 280, 430, 600]) spots.push(want - d, want + d);
+    let best = want;
+    let bestCost = Infinity;
+    for (const cx of spots) {
+      if (cx < 30 || cx > W() - 30) continue;
+      let unsafe = false;
+      for (const m of S.meteors) {
+        const t = (S.player.y - m.y) / m.vy;
+        if (t <= 0 || t > 1.1) continue;
+        const mx = m.x + m.vx * t;
+        if (Math.abs(mx - cx) < 95) { unsafe = true; break; }
+      }
+      const cost = Math.abs(cx - want) + (unsafe ? 10000 : 0);
+      if (cost < bestCost) { bestCost = cost; best = cx; }
+    }
+    S.player.tx = best;
+  }
+
+  // --- update ------------------------------------------------------------
+  function step(dtMs) {
+    const dt = Math.min(dtMs / 1000, 0.05);
+    S.time += dt;
+    if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 30);
+    if (S.invuln > 0) S.invuln -= dt;
+    if (!S.started || !S.alive) return;
+
+    S.level = 1 + Math.floor(S.score / 150);
+
+    // Spawning speeds up with the level.
+    S.starTimer -= dt;
+    if (S.starTimer <= 0) {
+      spawnStar();
+      S.starTimer = Math.max(0.24, 0.5 - 0.035 * S.level);
+    }
+    S.meteorTimer -= dt;
+    if (S.meteorTimer <= 0) {
+      spawnMeteor();
+      S.meteorTimer = Math.max(0.5, 1.4 - 0.1 * S.level);
+    }
+
+    if (AUTO) autopilot(dt);
+
+    // Player movement: keys, mouse, or the autopilot's target.
+    const speed = 1150;
+    let move = 0;
+    if (S.keys.ArrowLeft || S.keys.KeyA) move -= 1;
+    if (S.keys.ArrowRight || S.keys.KeyD) move += 1;
+    if (move !== 0) {
+      S.player.x += move * speed * dt;
+      S.player.tx = S.player.x;
+    } else {
+      const dx = S.player.tx - S.player.x;
+      const stepX = Math.max(-speed * dt, Math.min(speed * dt, dx));
+      S.player.x += stepX;
+    }
+    S.player.x = Math.max(28, Math.min(W() - 28, S.player.x));
+    S.player.y = groundY() - 26;
+
+    // Ember trail.
+    if (Math.random() < 0.7) {
+      S.sparks.push({
+        x: S.player.x + (Math.random() - 0.5) * 22,
+        y: S.player.y + 14,
+        vx: (Math.random() - 0.5) * 30,
+        vy: 40 + Math.random() * 60,
+        life: 0.5 + Math.random() * 0.3,
+        max: 0.8,
+        r: 2 + Math.random() * 3,
+      });
+    }
+
+    // Stars fall; catch them or lose the combo when one hits the ground.
+    for (let i = S.stars.length - 1; i >= 0; i--) {
+      const st = S.stars[i];
+      st.y += st.vy * dt;
+      st.spin += dt * 3;
+      const dx = st.x - S.player.x;
+      const dy = st.y - S.player.y;
+      if (dx * dx + dy * dy < (st.r + 26) * (st.r + 26)) {
+        const pts = 10 * S.combo;
+        S.score += pts;
+        S.pops.push({ x: st.x, y: st.y, txt: "+" + pts, life: 0.9, max: 0.9 });
+        burst(st.x, st.y, "#ffd94a", 12);
+        S.combo = Math.min(S.combo + 1, 9);
+        S.stars.splice(i, 1);
+      } else if (st.y > groundY()) {
+        S.combo = 1;
+        S.pops.push({ x: st.x, y: groundY() - 20, txt: "combo lost", life: 0.8, max: 0.8 });
+        S.stars.splice(i, 1);
+      }
+    }
+
+    // Meteors fall; one hit costs a life.
+    for (let i = S.meteors.length - 1; i >= 0; i--) {
+      const m = S.meteors[i];
+      m.y += m.vy * dt;
+      m.x += m.vx * dt;
+      m.rot += m.vr * dt;
+      if (m.x < 20 || m.x > W() - 20) m.vx *= -1;
+      const dx = m.x - S.player.x;
+      const dy = m.y - S.player.y;
+      if (S.invuln <= 0 && dx * dx + dy * dy < (m.r + 24) * (m.r + 24)) {
+        S.lives -= 1;
+        S.combo = 1;
+        S.invuln = 1.6;
+        S.shake = 14;
+        burst(S.player.x, S.player.y, "#ff5a4e", 22);
+        S.meteors.splice(i, 1);
+        if (S.lives <= 0) {
+          S.alive = false;
+          S.best = Math.max(S.best, S.score);
+        }
+      } else if (m.y > groundY() + 30) {
+        S.meteors.splice(i, 1);
+      }
+    }
+
+    // Particles and popups fade.
+    for (let i = S.sparks.length - 1; i >= 0; i--) {
+      const p = S.sparks[i];
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.life -= dt;
+      if (p.life <= 0) S.sparks.splice(i, 1);
+    }
+    for (let i = S.pops.length - 1; i >= 0; i--) {
+      const p = S.pops[i];
+      p.y -= 46 * dt;
+      p.life -= dt;
+      if (p.life <= 0) S.pops.splice(i, 1);
+    }
+  }
+
+  function burst(x, y, colour, n) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const v = 60 + Math.random() * 180;
+      S.sparks.push({
+        x, y,
+        vx: Math.cos(a) * v,
+        vy: Math.sin(a) * v,
+        life: 0.4 + Math.random() * 0.4,
+        max: 0.8,
+        r: 2 + Math.random() * 3,
+        colour,
+      });
+    }
+  }
+
+  // --- drawing -----------------------------------------------------------
+  function drawStar4(x, y, r, rot, colour) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.fillStyle = colour;
+    ctx.beginPath();
+    ctx.moveTo(0, -r);
+    ctx.quadraticCurveTo(0, 0, r, 0);
+    ctx.quadraticCurveTo(0, 0, 0, r);
+    ctx.quadraticCurveTo(0, 0, -r, 0);
+    ctx.quadraticCurveTo(0, 0, 0, -r);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function draw() {
+    const w = W(), h = H();
+    ctx.save();
+    if (S.shake > 0) {
+      ctx.translate((Math.random() - 0.5) * S.shake, (Math.random() - 0.5) * S.shake);
+    }
+
+    // Night sky.
+    const sky = ctx.createLinearGradient(0, 0, 0, h);
+    sky.addColorStop(0, "#0b0620");
+    sky.addColorStop(0.6, "#160a33");
+    sky.addColorStop(1, "#241040");
+    ctx.fillStyle = sky;
+    ctx.fillRect(-20, -20, w + 40, h + 40);
+
+    // Twinkling background stars.
+    for (const s of S.sky) {
+      const a = 0.35 + 0.65 * Math.abs(Math.sin(S.time * s.s + s.p));
+      ctx.globalAlpha = a;
+      ctx.fillStyle = "#cfe8ff";
+      ctx.beginPath();
+      ctx.arc(s.x * w, s.y * h, s.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // Ground glow.
+    const gy = groundY();
+    const gg = ctx.createLinearGradient(0, gy - 30, 0, h);
+    gg.addColorStop(0, "rgba(255,106,245,0)");
+    gg.addColorStop(1, "rgba(255,106,245,0.25)");
+    ctx.fillStyle = gg;
+    ctx.fillRect(0, gy - 30, w, h - gy + 30);
+    ctx.fillStyle = "#ff6af5";
+    ctx.fillRect(0, gy, w, 3);
+
+    // Falling stars.
+    for (const st of S.stars) {
+      ctx.save();
+      ctx.shadowColor = "#ffd94a";
+      ctx.shadowBlur = 22;
+      drawStar4(st.x, st.y, st.r, st.spin, "#ffd94a");
+      ctx.restore();
+    }
+
+    // Meteors.
+    for (const m of S.meteors) {
+      ctx.save();
+      ctx.translate(m.x, m.y);
+      ctx.rotate(m.rot);
+      ctx.shadowColor = "#ff5a2a";
+      ctx.shadowBlur = 26;
+      const g = ctx.createRadialGradient(-6, -6, 2, 0, 0, m.r);
+      g.addColorStop(0, "#ffb199");
+      g.addColorStop(0.5, "#c33d21");
+      g.addColorStop(1, "#5c130a");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      for (let k = 0; k < 8; k++) {
+        const a = (k / 8) * Math.PI * 2;
+        const rr = m.r * (0.82 + 0.18 * Math.sin(k * 2.7 + 1));
+        const px = Math.cos(a) * rr, py = Math.sin(a) * rr;
+        if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Sparks.
+    for (const p of S.sparks) {
+      ctx.globalAlpha = Math.max(0, p.life / p.max);
+      ctx.fillStyle = p.colour || "#ff9d3c";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // The ember spirit.
+    const p = S.player;
+    const blink = S.invuln > 0 && Math.floor(S.time * 12) % 2 === 0;
+    if (!blink) {
+      ctx.save();
+      ctx.shadowColor = "#ff8c1a";
+      ctx.shadowBlur = 44;
+      const g = ctx.createRadialGradient(p.x, p.y - 4, 2, p.x, p.y, 38);
+      g.addColorStop(0, "#fff6c9");
+      g.addColorStop(0.45, "#ffb02e");
+      g.addColorStop(1, "rgba(255,80,20,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 38, 0, Math.PI * 2);
+      ctx.fill();
+      // Flame tip.
+      ctx.fillStyle = "#ffe9a8";
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y - 30 - Math.sin(S.time * 9) * 4);
+      ctx.quadraticCurveTo(p.x + 13, p.y - 8, p.x + 8, p.y + 8);
+      ctx.quadraticCurveTo(p.x, p.y + 16, p.x - 8, p.y + 8);
+      ctx.quadraticCurveTo(p.x - 13, p.y - 8, p.x, p.y - 30 - Math.sin(S.time * 9) * 4);
+      ctx.fill();
+      // Eyes.
+      ctx.fillStyle = "#1a0b00";
+      ctx.beginPath();
+      ctx.arc(p.x - 8, p.y - 2, 3.4, 0, Math.PI * 2);
+      ctx.arc(p.x + 8, p.y - 2, 3.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Score popups.
+    ctx.textAlign = "center";
+    for (const pop of S.pops) {
+      ctx.globalAlpha = Math.max(0, pop.life / pop.max);
+      ctx.font = "700 30px 'JetBrains Mono', monospace";
+      ctx.fillStyle = pop.txt === "combo lost" ? "#ff8d84" : "#ffe9a8";
+      ctx.fillText(pop.txt, pop.x, pop.y);
+    }
+    ctx.globalAlpha = 1;
+
+    // HUD. The left block starts at x 460, clear of the make.fun brand
+    // badge the video carries top-left (x 96-426, y 96-224).
+    ctx.textAlign = "left";
+    ctx.font = "700 34px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText("SCORE  " + S.score, 460, 58);
+    ctx.fillStyle = S.combo > 1 ? "#ffd94a" : "#9d8fc7";
+    ctx.fillText("COMBO  x" + S.combo, 460, 104);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText("LEVEL  " + S.level, 460, 150);
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#ff6a6a";
+    let hearts = "";
+    for (let i = 0; i < 3; i++) hearts += i < S.lives ? "♥ " : "♡ ";
+    ctx.fillText("LIVES  " + hearts.trim(), w - 36, 58);
+    ctx.fillStyle = "#9d8fc7";
+    ctx.font = "700 26px 'JetBrains Mono', monospace";
+    ctx.fillText("BEST  " + S.best, w - 36, 104);
+
+    // Title / start / game-over overlays.
+    if (!S.started) {
+      overlay("EMBER RUSH", "Catch the stars. Dodge the meteors.", "Press any key or click to play", "#ffd94a");
+    } else if (!S.alive) {
+      overlay("GAME OVER", "Score " + S.score + "  ·  Best " + S.best, "Press R to run it back", "#ff6a6a");
+    }
+    ctx.restore();
+  }
+
+  function overlay(title, sub, hint, colour) {
+    const w = W(), h = H();
+    ctx.fillStyle = "rgba(7,4,18,0.55)";
+    ctx.fillRect(0, 0, w, h);
+    ctx.textAlign = "center";
+    ctx.fillStyle = colour;
+    ctx.font = "700 92px 'JetBrains Mono', monospace";
+    ctx.fillText(title, w / 2, h / 2 - 40);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "700 38px 'JetBrains Mono', monospace";
+    ctx.fillText(sub, w / 2, h / 2 + 30);
+    ctx.fillStyle = "#9d8fc7";
+    ctx.font = "700 28px 'JetBrains Mono', monospace";
+    ctx.fillText(hint, w / 2, h / 2 + 92);
+  }
+
+  // --- input -------------------------------------------------------------
+  window.addEventListener("keydown", (e) => {
+    S.keys[e.code] = true;
+    if (!S.started) { reset(); return; }
+    if (!S.alive && e.code === "KeyR") { reset(); return; }
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"].includes(e.code)) e.preventDefault();
+  });
+  window.addEventListener("keyup", (e) => { S.keys[e.code] = false; });
+  window.addEventListener("pointermove", (e) => {
+    S.player.tx = e.clientX;
+  });
+  window.addEventListener("pointerdown", () => {
+    if (!S.started) reset();
+    else if (!S.alive) reset();
+  });
+
+  // --- public handle for the video capture -------------------------------
+  window.game = {
+    state() {
+      return {
+        score: S.score, lives: S.lives, combo: S.combo, level: S.level,
+        alive: S.alive, started: S.started, best: S.best,
+        player: { x: S.player.x, y: S.player.y },
+        stars: S.stars.map((s) => ({ x: s.x, y: s.y })),
+        meteors: S.meteors.map((m) => ({ x: m.x, y: m.y })),
+      };
+    },
+    frame(dtMs) {
+      step(dtMs);
+      draw();
+    },
+    start() { if (!S.started) reset(); },
+  };
+
+  // Auto-start for the capture run (?auto / #auto / #manual): the video
+  // needs the game running from the first frame.
+  if (/[?#](auto|manual)/.test(location.search + location.hash)) reset();
+
+  // Normal play: requestAnimationFrame loop.
+  let last = performance.now();
+  function loop(now) {
+    const dt = now - last;
+    last = now;
+    if (!/[?#]manual/.test(location.hash)) {
+      step(dt);
+      draw();
+    }
+    requestAnimationFrame(loop);
+  }
+  draw();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
